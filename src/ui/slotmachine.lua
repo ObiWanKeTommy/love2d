@@ -5,7 +5,7 @@ local slotMachine = {}
 -- Constants
 local SYMBOLS         = { "7", "BAR", "BELL", "CHERRY", "STAR" }
 local REEL_COUNT      = 3
-local VISIBLE         = 3        -- symbols visible per reel
+local VISIBLE         = 3        -- symbol rows visible per reel
 local SYMBOL_H        = 70
 local REEL_W          = 160
 local REEL_PAD        = 20
@@ -13,28 +13,37 @@ local SPIN_SPEED      = 800      -- px/s at full speed
 local STOP_DELAY      = 0.35     -- seconds between each reel starting to brake
 local SPIN_COST       = 10
 local PAYOUTS         = { ["7"] = 100, STAR = 75, BELL = 50, BAR = 30, CHERRY = 20 }
-local BRAKE_DURATION  = 0.55     -- seconds for ease-out deceleration
-local BOUNCE_DURATION = 0.45     -- seconds for landing bounce
-local BOUNCE_AMP      = 9        -- px overshoot
-local COIN_SCALE_DUR  = 0.4      -- seconds for coin counter pop
+local BRAKE_DURATION  = 0.55
+local BOUNCE_DURATION = 0.45
+local BOUNCE_AMP      = 9
+local COIN_SCALE_DUR  = 0.4
+
+-- rows are 1-indexed (1=top visible, 2=middle/main payline, 3=bottom)
+-- mult is the payout multiplier for that payline
+local PAYLINES = {
+    { rows = {2, 2, 2}, color = {1.0, 0.85, 0.2}, mult = 1.0, name = "Middle"      },
+    { rows = {1, 1, 1}, color = {0.3, 0.85, 1.0}, mult = 1.5, name = "Top"         },
+    { rows = {3, 3, 3}, color = {0.3, 1.0, 0.45}, mult = 1.5, name = "Bottom"      },
+    { rows = {1, 2, 3}, color = {1.0, 0.5,  0.1}, mult = 2.0, name = "Diagonal \\" },
+    { rows = {3, 2, 1}, color = {1.0, 0.3,  0.8}, mult = 2.0, name = "Diagonal /"  },
+}
 
 -- Layout (computed in load)
 local totalW, totalH
 local originX, originY
 
 -- Reel state
--- Each reel: strip, offset, spinning, braking, brakeTimer, brakeStart,
---            brakeTarget, bounceT, bounceOff
 local reels = {}
 
-local state     = "idle"  -- "idle" | "spinning" | "stopping"
+local state     = "idle"
 local stopQueue = 0
 local stopTimer = 0
 
-local coins          = 100
-local lastWin        = 0
-local winPulse       = 0    -- increments while a win is displayed
+local coins      = 100
+local winResults = {}   -- { {plIdx, amount, symbol}, ... } for the last spin
+local totalWin   = 0
 
+local winPulse       = 0
 local shakeTimer     = 0
 local shakeX         = 0
 local shakeY         = 0
@@ -42,6 +51,8 @@ local coinScaleTimer = 0
 
 local font
 local smallFont
+local topVignette   -- mesh: dark→transparent from reel top edge downward
+local botVignette   -- mesh: transparent→dark toward reel bottom edge
 
 local function makeStrip(len)
     local strip = {}
@@ -60,6 +71,24 @@ function slotMachine.load()
     originX = (1280 - totalW) / 2
     originY = (720  - totalH) / 2
 
+    -- Vignette meshes (vertex-colour quads, created once after layout is set).
+    -- "strip" topology: triangles (v1,v2,v3) and (v2,v3,v4).
+    -- Vertex order: top-left, top-right, bottom-left, bottom-right.
+    local vigH = math.floor(totalH * 0.33)
+    local ox, oy, tw, th = originX, originY, totalW, totalH
+    topVignette = love.graphics.newMesh({
+        { ox,    oy,       0, 0, 0, 0, 0, 0.82 },
+        { ox+tw, oy,       1, 0, 0, 0, 0, 0.82 },
+        { ox,    oy+vigH,  0, 1, 0, 0, 0, 0    },
+        { ox+tw, oy+vigH,  1, 1, 0, 0, 0, 0    },
+    }, "strip")
+    botVignette = love.graphics.newMesh({
+        { ox,    oy+th-vigH, 0, 0, 0, 0, 0, 0    },
+        { ox+tw, oy+th-vigH, 1, 0, 0, 0, 0, 0    },
+        { ox,    oy+th,      0, 1, 0, 0, 0, 0.82 },
+        { ox+tw, oy+th,      1, 1, 0, 0, 0, 0.82 },
+    }, "strip")
+
     for i = 1, REEL_COUNT do
         reels[i] = {
             strip       = makeStrip(40),
@@ -75,6 +104,8 @@ function slotMachine.load()
     end
 end
 
+-- row is 1-indexed: 1=top visible, 2=middle, 3=bottom
+-- Used for visual rendering — returns symbol that starts at or above this row.
 local function getSymbol(reel, row)
     local stripLen  = #reel.strip
     local cellIndex = math.floor(reel.offset / SYMBOL_H) + row
@@ -82,12 +113,16 @@ local function getSymbol(reel, row)
     return reel.strip[cellIndex]
 end
 
-local function centerSymbol(reel)
-    return getSymbol(reel, 2)
+-- Payline detection — returns the symbol whose centre covers the given visible row.
+-- Correct even when the reel is stopped at a partial (between-symbol) offset.
+local function getPaylineSymbol(reel, row)
+    local centerY   = (row - 1) * SYMBOL_H + SYMBOL_H / 2   -- px from reel top
+    local stripLen  = #reel.strip
+    local cellIndex = math.floor((reel.offset + centerY) / SYMBOL_H) + 1
+    cellIndex = ((cellIndex - 1) % stripLen) + 1
+    return reel.strip[cellIndex]
 end
 
--- Draw a symbol centred at (cx, cy).
--- dimmed: reel is at full spin speed (symbols blurred)
 local function drawSymbol(sym, cx, cy, dimmed)
     local a = dimmed and 0.45 or 1.0
 
@@ -168,10 +203,75 @@ local function drawSymbol(sym, cx, cy, dimmed)
     end
 end
 
+-- Draw all 5 paylines. winSet: table keyed by plIdx for currently winning lines,
+-- or nil to draw everything at idle-dimmed opacity.
+local function drawPaylines(winSet)
+    local framepad = 24
+    local leftX  = originX - framepad - 22
+    local rightX = originX + totalW + framepad + 12
+
+    for pi, pl in ipairs(PAYLINES) do
+        local isWinner = winSet and winSet[pi]
+
+        local lineA, markerA, lw
+        if winSet then
+            if isWinner then
+                -- Winning line pulses brightly
+                lineA   = 0.65 + 0.3 * math.abs(math.sin(winPulse * math.pi * 3))
+                markerA = lineA
+                lw      = 3
+            else
+                -- Losing lines fade to background
+                lineA   = 0.08
+                markerA = 0.08
+                lw      = 1.5
+            end
+        else
+            -- No win yet / spinning: all lines shown dimly
+            lineA   = 0.28
+            markerA = 0.35
+            lw      = 1.5
+        end
+
+        local c = pl.color
+        love.graphics.setColor(c[1], c[2], c[3], lineA)
+        love.graphics.setLineWidth(lw)
+
+        -- Build polyline: left margin → reel centers → right margin
+        local pts = {}
+        local ly1 = originY + (pl.rows[1] - 1) * SYMBOL_H + SYMBOL_H / 2
+        table.insert(pts, leftX)
+        table.insert(pts, ly1)
+        for j = 1, REEL_COUNT do
+            local rx = originX + (j - 1) * (REEL_W + REEL_PAD) + REEL_W / 2
+            local ry = originY + (pl.rows[j] - 1) * SYMBOL_H + SYMBOL_H / 2
+            table.insert(pts, rx)
+            table.insert(pts, ry)
+        end
+        local ry3 = originY + (pl.rows[REEL_COUNT] - 1) * SYMBOL_H + SYMBOL_H / 2
+        table.insert(pts, rightX)
+        table.insert(pts, ry3)
+        love.graphics.line(unpack(pts))
+
+        -- Left side marker (filled bar)
+        love.graphics.setColor(c[1], c[2], c[3], markerA)
+        love.graphics.rectangle("fill", leftX - 12, ly1 - 9, 12, 18, 2, 2)
+
+        -- Right side marker
+        love.graphics.rectangle("fill", rightX, ry3 - 9, 12, 18, 2, 2)
+
+        -- Payline index label inside left marker
+        love.graphics.setColor(0, 0, 0, markerA)
+        love.graphics.setFont(smallFont)
+        love.graphics.printf(tostring(pi), leftX - 12, ly1 - 7, 12, "center")
+    end
+end
+
 local function startSpin()
     coins          = coins - SPIN_COST
     coinScaleTimer = COIN_SCALE_DUR
-    lastWin        = 0
+    winResults     = {}
+    totalWin       = 0
     winPulse       = 0
     state          = "spinning"
     stopQueue      = REEL_COUNT
@@ -188,8 +288,6 @@ local function startSpin()
     end
 end
 
--- Begin ease-out deceleration for the next still-spinning reel.
--- stopQueue is NOT decremented here; that happens when braking finishes.
 local function startBrakingNextReel()
     for i = 1, REEL_COUNT do
         local r = reels[i]
@@ -198,15 +296,36 @@ local function startBrakingNextReel()
             r.braking     = true
             r.brakeTimer  = 0
             r.brakeStart  = r.offset
-            -- Land on a clean symbol boundary a few cells ahead
-            r.brakeTarget = math.ceil((r.offset + SYMBOL_H * 2.5) / SYMBOL_H) * SYMBOL_H
+            -- Snap to a clean boundary a few cells ahead, then add a random
+            -- sub-cell offset so reels occasionally stop between symbols.
+            local snap    = math.ceil((r.offset + SYMBOL_H * 2.5) / SYMBOL_H) * SYMBOL_H
+            r.brakeTarget = snap + love.math.random(0, SYMBOL_H - 1)
             return
         end
     end
 end
 
+local function checkWins()
+    winResults = {}
+    totalWin   = 0
+    for pi, pl in ipairs(PAYLINES) do
+        local s1 = getPaylineSymbol(reels[1], pl.rows[1])
+        local s2 = getPaylineSymbol(reels[2], pl.rows[2])
+        local s3 = getPaylineSymbol(reels[3], pl.rows[3])
+        if s1 == s2 and s2 == s3 then
+            local amount = math.floor((PAYOUTS[s1] or 0) * pl.mult)
+            table.insert(winResults, { plIdx = pi, amount = amount, symbol = s1 })
+            totalWin = totalWin + amount
+        end
+    end
+    if totalWin > 0 then
+        coins          = coins + totalWin
+        shakeTimer     = 0.6
+        coinScaleTimer = COIN_SCALE_DUR
+    end
+end
+
 function slotMachine.update(dt)
-    -- Sequence: fire braking for each reel one at a time
     if state == "stopping" then
         stopTimer = stopTimer - dt
         if stopTimer <= 0 then
@@ -222,14 +341,12 @@ function slotMachine.update(dt)
     for i = 1, REEL_COUNT do
         local r = reels[i]
 
-        -- Full-speed scroll
         if r.spinning then
             r.offset = r.offset + SPIN_SPEED * dt
             local maxOffset = #r.strip * SYMBOL_H
             if r.offset >= maxOffset then r.offset = r.offset % maxOffset end
         end
 
-        -- Ease-out deceleration (quartic)
         if r.braking then
             r.brakeTimer = r.brakeTimer + dt
             local t    = math.min(r.brakeTimer / BRAKE_DURATION, 1)
@@ -238,24 +355,15 @@ function slotMachine.update(dt)
             if t >= 1 then
                 r.braking  = false
                 r.offset   = r.brakeTarget
-                r.bounceT  = 0     -- kick off bounce
+                r.bounceT  = 0
                 stopQueue  = stopQueue - 1
                 if stopQueue == 0 then
                     state = "idle"
-                    local s1 = centerSymbol(reels[1])
-                    local s2 = centerSymbol(reels[2])
-                    local s3 = centerSymbol(reels[3])
-                    if s1 == s2 and s2 == s3 then
-                        lastWin        = PAYOUTS[s1] or 0
-                        coins          = coins + lastWin
-                        shakeTimer     = 0.6
-                        coinScaleTimer = COIN_SCALE_DUR
-                    end
+                    checkWins()
                 end
             end
         end
 
-        -- Damped-sine bounce after landing
         if r.bounceT >= 0 then
             r.bounceT = r.bounceT + dt
             local t   = r.bounceT / BOUNCE_DURATION
@@ -267,7 +375,6 @@ function slotMachine.update(dt)
         end
     end
 
-    -- Screen shake: magnitude fades as timer runs out
     if shakeTimer > 0 then
         shakeTimer = shakeTimer - dt
         local mag  = (shakeTimer / 0.6) * 7
@@ -278,17 +385,15 @@ function slotMachine.update(dt)
     end
 
     if coinScaleTimer > 0 then coinScaleTimer = coinScaleTimer - dt end
-    if lastWin > 0        then winPulse = winPulse + dt end
+    if totalWin > 0         then winPulse = winPulse + dt end
 end
 
 function slotMachine.draw()
     local W, H = 1280, 720
 
-    -- Background drawn before shake so screen edges stay filled
     love.graphics.setColor(0.08, 0.08, 0.12)
     love.graphics.rectangle("fill", 0, 0, W, H)
 
-    -- Everything else moves with the screen shake
     love.graphics.push()
     love.graphics.translate(shakeX, shakeY)
 
@@ -297,18 +402,17 @@ function slotMachine.draw()
     love.graphics.setColor(1, 0.85, 0.2)
     love.graphics.printf("SLOT ROGUELITE", 0, 40, W, "center")
 
-    -- Coin counter with pop-scale animation
+    -- Coin counter with pop-scale
     do
         local coinText = "COINS: " .. coins
         local scale    = 1.0
         if coinScaleTimer > 0 then
             local t = coinScaleTimer / COIN_SCALE_DUR
-            scale = 1 + 0.45 * math.sin(t * math.pi)  -- peaks at 1.45x
+            scale = 1 + 0.45 * math.sin(t * math.pi)
         end
         local tw = font:getWidth(coinText)
-        local cy = 90 + font:getHeight() / 2
         love.graphics.push()
-        love.graphics.translate(W / 2, cy)
+        love.graphics.translate(W / 2, 90 + font:getHeight() / 2)
         love.graphics.scale(scale, scale)
         love.graphics.setFont(font)
         love.graphics.setColor(1, 0.85, 0.2)
@@ -316,49 +420,73 @@ function slotMachine.draw()
         love.graphics.pop()
     end
 
-    -- Outer frame
+    -- Metallic frame — concentric filled rects simulate a machined brass/gold bezel.
+    -- Each inner rect is smaller; the visible "stack" of colour bands reads as a
+    -- chamfered metal edge (dark outer → bright highlight → mid body → bright inner → dark groove).
     local framepad = 24
-    love.graphics.setColor(0.6, 0.5, 0.2)
-    love.graphics.setLineWidth(4)
-    love.graphics.rectangle("line",
-        originX - framepad, originY - framepad,
-        totalW + framepad * 2, totalH + framepad * 2, 8, 8)
+    local fp = framepad
+    local ox, oy = originX - fp, originY - fp
+    local fw, fh = totalW + fp * 2, totalH + fp * 2
 
-    -- Inner frame fill
-    love.graphics.setColor(0.05, 0.05, 0.08)
-    love.graphics.rectangle("fill",
-        originX - framepad + 2, originY - framepad + 2,
-        totalW + framepad * 2 - 4, totalH + framepad * 2 - 4, 8, 8)
+    love.graphics.setColor(0,    0,    0,    0.55)  -- drop shadow
+    love.graphics.rectangle("fill", ox + 4, oy + 4, fw, fh, 10, 10)
 
-    -- Reels (clipped to reel area)
+    love.graphics.setColor(0.10, 0.08, 0.02)        -- outer dark edge
+    love.graphics.rectangle("fill", ox, oy, fw, fh, 10, 10)
+
+    love.graphics.setColor(0.72, 0.60, 0.17)        -- bright highlight rim
+    love.graphics.rectangle("fill", ox+3, oy+3, fw-6, fh-6, 8, 8)
+
+    love.graphics.setColor(0.22, 0.17, 0.05)        -- main metallic body
+    love.graphics.rectangle("fill", ox+6, oy+6, fw-12, fh-12, 7, 7)
+
+    love.graphics.setColor(0.52, 0.43, 0.12)        -- inner bevel highlight
+    love.graphics.rectangle("fill", ox+9, oy+9, fw-18, fh-18, 6, 6)
+
+    love.graphics.setColor(0.08, 0.06, 0.02)        -- inner dark groove
+    love.graphics.rectangle("fill", ox+13, oy+13, fw-26, fh-26, 5, 5)
+
+    love.graphics.setColor(0.05, 0.05, 0.08)        -- content background fill
+    love.graphics.rectangle("fill", ox+15, oy+15, fw-30, fh-30, 5, 5)
+
+    -- Build winning-payline lookup for glow (nil when no wins)
+    local winSet = nil
+    if #winResults > 0 then
+        winSet = {}
+        for _, wr in ipairs(winResults) do
+            winSet[wr.plIdx] = true
+        end
+    end
+
+    -- Reels
     love.graphics.setScissor(originX, originY, totalW, totalH)
     for i = 1, REEL_COUNT do
         local r      = reels[i]
         local rx     = originX + (i - 1) * (REEL_W + REEL_PAD)
         local subOff = r.offset % SYMBOL_H
-        local reelY  = originY + r.bounceOff   -- bounce shifts whole reel column
+        local reelY  = originY + r.bounceOff
 
         for row = 0, VISIBLE do
-            local sym = getSymbol(r, row + 1)
-            local sy  = reelY + row * SYMBOL_H - subOff
+            local sym  = getSymbol(r, row + 1)
+            local sy   = reelY + row * SYMBOL_H - subOff
+            local row1 = row + 1   -- 1-indexed row for payline lookup
 
-            -- Cell background
-            love.graphics.setColor(0.12, 0.12, 0.18)
+            -- Cell background — middle row slightly brighter to simulate depth lighting
+            local bright = (row == 1) and 1.18 or (row == 0 and 0.80 or 0.80)
+            love.graphics.setColor(0.12 * bright, 0.12 * bright, 0.18 * bright)
             love.graphics.rectangle("fill", rx, sy, REEL_W, SYMBOL_H - 2)
 
-            -- Golden flash overlay on payline row while win is displayed
-            -- row==1 is the payline (second visible row from top)
-            if lastWin > 0 and row == 1 then
-                local glowA = 0.1 + 0.2 * math.abs(math.sin(winPulse * math.pi * 3))
-                love.graphics.setColor(1, 0.85, 0.2, glowA)
-                love.graphics.rectangle("fill", rx, sy, REEL_W, SYMBOL_H - 2)
-            end
-
-            -- Only dim symbols when reel is at full spin speed
             drawSymbol(sym, rx + REEL_W / 2, sy + SYMBOL_H / 2, r.spinning)
         end
 
-        -- Reel divider lines
+        -- Subtle vertical texture lines within the reel column
+        love.graphics.setColor(0, 0, 0, 0.10)
+        love.graphics.setLineWidth(1)
+        for vx = rx + 22, rx + REEL_W - 10, 22 do
+            love.graphics.line(vx, originY, vx, originY + totalH)
+        end
+
+        -- Reel dividers
         love.graphics.setColor(0.3, 0.25, 0.1)
         love.graphics.setLineWidth(2)
         if i < REEL_COUNT then
@@ -367,15 +495,72 @@ function slotMachine.draw()
                 rx + REEL_W + REEL_PAD / 2, originY + totalH)
         end
     end
+
+    -- Horizontal scan lines across the whole reel window (fixed, not scrolling)
+    love.graphics.setLineWidth(1)
+    love.graphics.setColor(0, 0, 0, 0.07)
+    for y = originY + 5, originY + totalH, 5 do
+        love.graphics.line(originX, y, originX + totalW, y)
+    end
+
+    -- Bright thin separator between each cell row
+    love.graphics.setColor(0.35, 0.30, 0.10, 0.45)
+    love.graphics.setLineWidth(1)
+    for row = 1, VISIBLE - 1 do
+        local sepY = originY + row * SYMBOL_H - 1
+        love.graphics.line(originX, sepY, originX + totalW, sepY)
+        love.graphics.setColor(0, 0, 0, 0.5)
+        love.graphics.line(originX, sepY + 1, originX + totalW, sepY + 1)
+        love.graphics.setColor(0.35, 0.30, 0.10, 0.45)
+    end
+
+    -- Top and bottom vignette overlays (drawn over symbols and scan lines)
+    love.graphics.setColor(1, 1, 1)   -- mesh uses its own vertex colours
+    love.graphics.draw(topVignette)
+    love.graphics.draw(botVignette)
+
+    -- Winning payline glow — drawn last so it sits on top of all texture layers.
+    -- Uses the same centre-based row arithmetic as getPaylineSymbol so the
+    -- highlighted cell always matches the symbol that triggered the win,
+    -- even when the reel stopped at a partial (between-symbol) offset.
+    if winSet then
+        local pulseA = 0.35 + 0.45 * math.abs(math.sin(winPulse * math.pi * 3))
+        for i = 1, REEL_COUNT do
+            local r        = reels[i]
+            local rx       = originX + (i - 1) * (REEL_W + REEL_PAD)
+            local subOff   = r.offset % SYMBOL_H
+            local reelY    = originY + r.bounceOff
+            local baseIdx  = math.floor(r.offset / SYMBOL_H)
+
+            for pi, pl in ipairs(PAYLINES) do
+                if winSet[pi] then
+                    -- Mirror getPaylineSymbol: find the strip cell covering the
+                    -- centre of pl.rows[i], then back-calculate the visual row.
+                    local centerY  = (pl.rows[i] - 1) * SYMBOL_H + SYMBOL_H / 2
+                    local winIdx   = math.floor((r.offset + centerY) / SYMBOL_H)
+                    local visualRow = winIdx - baseIdx   -- 0-indexed draw-loop row
+
+                    local sy = reelY + visualRow * SYMBOL_H - subOff
+                    local c  = pl.color
+                    -- Solid base tint
+                    love.graphics.setColor(c[1], c[2], c[3], 0.22)
+                    love.graphics.rectangle("fill", rx, sy, REEL_W, SYMBOL_H - 2)
+                    -- Pulsing bright overlay
+                    love.graphics.setColor(c[1], c[2], c[3], pulseA)
+                    love.graphics.rectangle("fill", rx, sy, REEL_W, SYMBOL_H - 2)
+                    -- Sharp inner border to frame the cell
+                    love.graphics.setColor(c[1], c[2], c[3], 0.9)
+                    love.graphics.setLineWidth(2)
+                    love.graphics.rectangle("line", rx + 1, sy + 1, REEL_W - 2, SYMBOL_H - 4)
+                end
+            end
+        end
+    end
+
     love.graphics.setScissor()
 
-    -- Centre-row payline highlight
-    local lineY = originY + SYMBOL_H + SYMBOL_H / 2
-    love.graphics.setColor(1, 0.85, 0.2, 0.25)
-    love.graphics.rectangle("fill", originX, lineY - SYMBOL_H / 2, totalW, SYMBOL_H)
-    love.graphics.setColor(1, 0.85, 0.2, 0.7)
-    love.graphics.setLineWidth(2)
-    love.graphics.rectangle("line", originX, lineY - SYMBOL_H / 2, totalW, SYMBOL_H)
+    -- Paylines (drawn outside the scissor so they extend past the reel area)
+    drawPaylines(winSet)
 
     -- Status text
     love.graphics.setFont(smallFont)
@@ -384,19 +569,33 @@ function slotMachine.draw()
         love.graphics.setColor(0.9, 0.2, 0.2)
         love.graphics.printf("GAME OVER", 0, statusY, W, "center")
     elseif state == "idle" then
-        if lastWin > 0 then
+        if #winResults == 1 then
+            local wr = winResults[1]
+            local c  = PAYLINES[wr.plIdx].color
+            love.graphics.setColor(c[1], c[2], c[3])
+            love.graphics.printf(
+                "WINNER!  3x " .. wr.symbol .. "  on " .. PAYLINES[wr.plIdx].name ..
+                "  (x" .. PAYLINES[wr.plIdx].mult .. ")  +" .. wr.amount .. " coins" ..
+                "   —   Press SPACE to spin",
+                0, statusY, W, "center")
+        elseif #winResults > 1 then
             love.graphics.setColor(1, 0.85, 0.2)
-            love.graphics.printf("WINNER! +" .. lastWin .. " coins  —  Press SPACE to spin again", 0, statusY, W, "center")
+            love.graphics.printf(
+                "JACKPOT!  " .. #winResults .. " winning paylines  +" ..
+                totalWin .. " coins total   —   Press SPACE to spin",
+                0, statusY, W, "center")
         else
             love.graphics.setColor(0.6, 0.6, 0.6)
-            love.graphics.printf("Press SPACE to spin  (costs " .. SPIN_COST .. " coins)", 0, statusY, W, "center")
+            love.graphics.printf(
+                "Press SPACE to spin  (costs " .. SPIN_COST .. " coins)",
+                0, statusY, W, "center")
         end
     else
         love.graphics.setColor(0.8, 0.8, 0.8)
         love.graphics.printf("Spinning...", 0, statusY, W, "center")
     end
 
-    love.graphics.pop()  -- end shake transform
+    love.graphics.pop()
 end
 
 function slotMachine.keypressed(key)
@@ -404,7 +603,7 @@ function slotMachine.keypressed(key)
         if state == "idle" and coins >= SPIN_COST then
             startSpin()
             state     = "stopping"
-            stopTimer = STOP_DELAY * 2  -- brief full-speed spin before braking
+            stopTimer = STOP_DELAY * 2
         end
     end
 end
