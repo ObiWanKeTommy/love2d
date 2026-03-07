@@ -1,0 +1,13 @@
+# LOVE2D build artifacts
+*.love
+
+# macOS
+.DS_Store
+
+# Editor files
+.vscode/
+*.swp
+*~
+
+# Logs
+*.log
