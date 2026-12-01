@@ -28,6 +28,21 @@ local PAYLINES = {
     { rows = {3, 2, 1}, color = {1.0, 0.3,  0.8}, mult = 2.0, name = "Diagonal /"  },
 }
 
+local SPINS_PER_ROUND = 10
+
+local UPGRADES = {
+    { id = "lucky_cherry", name = "Lucky Cherry", icon = "CHERRY",
+      desc = "Cherries pay\nout double"              },
+    { id = "extra_spin",   name = "Extra Spin",   icon = "STAR",
+      desc = "+2 bonus spins\nadded each round"      },
+    { id = "lucky_seven",  name = "Lucky Seven",  icon = "7",
+      desc = "Sevens appear\nmore frequently"        },
+    { id = "gold_rush",    name = "Gold Rush",    icon = "BAR",
+      desc = "All payouts\nincreased by 25%"         },
+    { id = "double_down",  name = "Double Down",  icon = "BELL",
+      desc = "Middle payline\npays 3x instead of 1x" },
+}
+
 -- Layout (computed in load)
 local totalW, totalH
 local originX, originY
@@ -43,6 +58,13 @@ local coins      = 100
 local winResults = {}   -- { {plIdx, amount, symbol}, ... } for the last spin
 local totalWin   = 0
 
+-- Round system
+local round              = 1
+local spinsLeft          = SPINS_PER_ROUND
+local activeUpgrades     = {}   -- list of upgrade id strings, stacks across rounds
+local offerCards         = {}   -- 3 UPGRADES indices shown on the round-complete screen
+local roundCompleteDelay = 0    -- counts down after last spin before showing upgrade screen
+
 local winPulse       = 0
 local shakeTimer     = 0
 local shakeX         = 0
@@ -50,20 +72,32 @@ local shakeY         = 0
 local coinScaleTimer = 0
 
 local font
+local medFont
 local smallFont
 local topVignette   -- mesh: dark→transparent from reel top edge downward
 local botVignette   -- mesh: transparent→dark toward reel bottom edge
 
 local function makeStrip(len)
+    -- Build a weighted pool; Lucky Seven stacks increase the "7" weight by +2 each.
+    local sevenBoost = 0
+    for _, uid in ipairs(activeUpgrades) do
+        if uid == "lucky_seven" then sevenBoost = sevenBoost + 2 end
+    end
+    local pool = {}
+    for _, sym in ipairs(SYMBOLS) do
+        local w = (sym == "7") and (1 + sevenBoost) or 1
+        for _ = 1, w do table.insert(pool, sym) end
+    end
     local strip = {}
     for i = 1, len do
-        strip[i] = SYMBOLS[love.math.random(#SYMBOLS)]
+        strip[i] = pool[love.math.random(#pool)]
     end
     return strip
 end
 
 function slotMachine.load()
     font      = love.graphics.newFont(36)
+    medFont   = love.graphics.newFont(22)
     smallFont = love.graphics.newFont(14)
 
     totalW  = REEL_COUNT * REEL_W + (REEL_COUNT - 1) * REEL_PAD
@@ -267,8 +301,29 @@ local function drawPaylines(winSet)
     end
 end
 
+-- Returns the effective payout multiplier for a payline, accounting for upgrades.
+local function getPaylineMult(plIdx)
+    local mult = PAYLINES[plIdx].mult
+    if plIdx == 1 then  -- Middle payline: Double Down adds +2 per stack
+        for _, uid in ipairs(activeUpgrades) do
+            if uid == "double_down" then mult = mult + 2 end
+        end
+    end
+    return mult
+end
+
+-- Applies upgrade bonuses to a base payout amount for a given symbol.
+local function applyPayoutUpgrades(amount, symbol)
+    for _, uid in ipairs(activeUpgrades) do
+        if uid == "lucky_cherry" and symbol == "CHERRY" then amount = amount * 2   end
+        if uid == "gold_rush"                            then amount = amount * 1.25 end
+    end
+    return math.floor(amount)
+end
+
 local function startSpin()
     coins          = coins - SPIN_COST
+    spinsLeft      = spinsLeft - 1
     coinScaleTimer = COIN_SCALE_DUR
     winResults     = {}
     totalWin       = 0
@@ -308,12 +363,13 @@ end
 local function checkWins()
     winResults = {}
     totalWin   = 0
-    for pi, pl in ipairs(PAYLINES) do
-        local s1 = getPaylineSymbol(reels[1], pl.rows[1])
-        local s2 = getPaylineSymbol(reels[2], pl.rows[2])
-        local s3 = getPaylineSymbol(reels[3], pl.rows[3])
+    for pi, _ in ipairs(PAYLINES) do
+        local s1 = getPaylineSymbol(reels[1], PAYLINES[pi].rows[1])
+        local s2 = getPaylineSymbol(reels[2], PAYLINES[pi].rows[2])
+        local s3 = getPaylineSymbol(reels[3], PAYLINES[pi].rows[3])
         if s1 == s2 and s2 == s3 then
-            local amount = math.floor((PAYOUTS[s1] or 0) * pl.mult)
+            local base   = math.floor((PAYOUTS[s1] or 0) * getPaylineMult(pi))
+            local amount = applyPayoutUpgrades(base, s1)
             table.insert(winResults, { plIdx = pi, amount = amount, symbol = s1 })
             totalWin = totalWin + amount
         end
@@ -322,6 +378,10 @@ local function checkWins()
         coins          = coins + totalWin
         shakeTimer     = 0.6
         coinScaleTimer = COIN_SCALE_DUR
+    end
+    -- If this was the last spin, schedule the upgrade screen.
+    if spinsLeft == 0 then
+        roundCompleteDelay = 2.2
     end
 end
 
@@ -386,6 +446,113 @@ function slotMachine.update(dt)
 
     if coinScaleTimer > 0 then coinScaleTimer = coinScaleTimer - dt end
     if totalWin > 0         then winPulse = winPulse + dt end
+
+    -- Countdown before showing the upgrade screen after the last spin of a round.
+    if roundCompleteDelay > 0 then
+        roundCompleteDelay = roundCompleteDelay - dt
+        if roundCompleteDelay <= 0 then
+            roundCompleteDelay = 0
+            -- Pick 3 unique upgrade cards via Fisher-Yates shuffle.
+            local avail = {}
+            for i = 1, #UPGRADES do avail[i] = i end
+            for i = #avail, 2, -1 do
+                local j = love.math.random(i)
+                avail[i], avail[j] = avail[j], avail[i]
+            end
+            offerCards = { avail[1], avail[2], avail[3] }
+            state = "roundComplete"
+        end
+    end
+end
+
+local function drawRoundCompleteScreen()
+    local W, H = 1280, 720
+
+    -- Dark overlay
+    love.graphics.setColor(0, 0, 0, 0.78)
+    love.graphics.rectangle("fill", 0, 0, W, H)
+
+    -- Header
+    love.graphics.setFont(font)
+    love.graphics.setColor(1, 0.85, 0.2)
+    love.graphics.printf("ROUND " .. round .. " COMPLETE", 0, 72, W, "center")
+
+    love.graphics.setFont(medFont)
+    love.graphics.setColor(0.65, 0.65, 0.72)
+    love.graphics.printf("Choose an upgrade for Round " .. (round + 1), 0, 128, W, "center")
+
+    -- Active upgrades summary
+    if #activeUpgrades > 0 then
+        local names = {}
+        for _, uid in ipairs(activeUpgrades) do
+            for _, u in ipairs(UPGRADES) do
+                if u.id == uid then table.insert(names, u.name); break end
+            end
+        end
+        love.graphics.setFont(smallFont)
+        love.graphics.setColor(0.42, 0.42, 0.50)
+        love.graphics.printf("Active: " .. table.concat(names, "  •  "), 0, 162, W, "center")
+    end
+
+    -- Cards
+    local CW, CH   = 235, 305
+    local GAP       = 38
+    local startX    = (W - (3 * CW + 2 * GAP)) / 2
+    local cardY     = 192
+
+    for slot = 1, 3 do
+        local upIdx = offerCards[slot]
+        if not upIdx then break end
+        local up = UPGRADES[upIdx]
+        local cx = startX + (slot - 1) * (CW + GAP)
+
+        -- Drop shadow
+        love.graphics.setColor(0, 0, 0, 0.55)
+        love.graphics.rectangle("fill", cx + 5, cardY + 5, CW, CH, 9, 9)
+
+        -- Card body
+        love.graphics.setColor(0.10, 0.10, 0.16)
+        love.graphics.rectangle("fill", cx, cardY, CW, CH, 9, 9)
+
+        -- Outer border (dark gold)
+        love.graphics.setColor(0.42, 0.34, 0.08)
+        love.graphics.setLineWidth(3)
+        love.graphics.rectangle("line", cx, cardY, CW, CH, 9, 9)
+        -- Inner border (bright gold)
+        love.graphics.setColor(0.78, 0.64, 0.18)
+        love.graphics.setLineWidth(1)
+        love.graphics.rectangle("line", cx + 3, cardY + 3, CW - 6, CH - 6, 7, 7)
+
+        -- Symbol icon centred in the upper half of the card
+        drawSymbol(up.icon, cx + CW / 2, cardY + 72, false)
+
+        -- Upgrade name
+        love.graphics.setFont(medFont)
+        love.graphics.setColor(1, 0.88, 0.28)
+        love.graphics.printf(up.name, cx, cardY + 140, CW, "center")
+
+        -- Description (two lines)
+        love.graphics.setFont(smallFont)
+        love.graphics.setColor(0.72, 0.72, 0.80)
+        love.graphics.printf(up.desc, cx + 12, cardY + 172, CW - 24, "center")
+
+        -- Key badge
+        local bx = cx + CW / 2 - 20
+        local by = cardY + CH - 52
+        love.graphics.setColor(0.20, 0.20, 0.28)
+        love.graphics.rectangle("fill", bx, by, 40, 32, 5, 5)
+        love.graphics.setColor(0.65, 0.52, 0.14)
+        love.graphics.setLineWidth(1.5)
+        love.graphics.rectangle("line", bx, by, 40, 32, 5, 5)
+        love.graphics.setFont(medFont)
+        love.graphics.setColor(1, 0.85, 0.2)
+        love.graphics.printf(tostring(slot), cx, by + 5, CW, "center")
+    end
+
+    -- Instruction
+    love.graphics.setFont(smallFont)
+    love.graphics.setColor(0.40, 0.40, 0.48)
+    love.graphics.printf("Press  1  2  or  3  to choose", 0, cardY + CH + 18, W, "center")
 end
 
 function slotMachine.draw()
@@ -419,6 +586,16 @@ function slotMachine.draw()
         love.graphics.print(coinText, -tw / 2, -font:getHeight() / 2)
         love.graphics.pop()
     end
+
+    -- Round and spins HUD
+    love.graphics.setFont(medFont)
+    local spinColor = spinsLeft > 3 and {0.35, 0.90, 0.45}
+                   or spinsLeft > 1 and {1.00, 0.85, 0.20}
+                   or                   {1.00, 0.30, 0.30}
+    love.graphics.setColor(unpack(spinColor))
+    love.graphics.printf(
+        "Round " .. round .. "   |   Spins: " .. spinsLeft,
+        0, 142, W, "center")
 
     -- Metallic frame — concentric filled rects simulate a machined brass/gold bezel.
     -- Each inner rect is smaller; the visible "stack" of colour bands reads as a
@@ -565,9 +742,12 @@ function slotMachine.draw()
     -- Status text
     love.graphics.setFont(smallFont)
     local statusY = originY + totalH + 40
-    if coins <= 0 and state == "idle" then
+    if coins <= 0 and state == "idle" and spinsLeft == 0 then
         love.graphics.setColor(0.9, 0.2, 0.2)
         love.graphics.printf("GAME OVER", 0, statusY, W, "center")
+    elseif state == "idle" and spinsLeft == 0 then
+        love.graphics.setColor(0.65, 0.65, 0.70)
+        love.graphics.printf("Round complete — preparing upgrades...", 0, statusY, W, "center")
     elseif state == "idle" then
         if #winResults == 1 then
             local wr = winResults[1]
@@ -575,7 +755,7 @@ function slotMachine.draw()
             love.graphics.setColor(c[1], c[2], c[3])
             love.graphics.printf(
                 "WINNER!  3x " .. wr.symbol .. "  on " .. PAYLINES[wr.plIdx].name ..
-                "  (x" .. PAYLINES[wr.plIdx].mult .. ")  +" .. wr.amount .. " coins" ..
+                "  (x" .. getPaylineMult(wr.plIdx) .. ")  +" .. wr.amount .. " coins" ..
                 "   —   Press SPACE to spin",
                 0, statusY, W, "center")
         elseif #winResults > 1 then
@@ -595,12 +775,52 @@ function slotMachine.draw()
         love.graphics.printf("Spinning...", 0, statusY, W, "center")
     end
 
+    -- Active upgrades list
+    if #activeUpgrades > 0 then
+        local names = {}
+        for _, uid in ipairs(activeUpgrades) do
+            for _, u in ipairs(UPGRADES) do
+                if u.id == uid then table.insert(names, u.name); break end
+            end
+        end
+        love.graphics.setFont(smallFont)
+        love.graphics.setColor(0.38, 0.38, 0.46)
+        love.graphics.printf(
+            "Active upgrades:  " .. table.concat(names, "  •  "),
+            0, statusY + 22, W, "center")
+    end
+
     love.graphics.pop()
+
+    -- Round complete upgrade screen (drawn outside the shake transform — it's an overlay)
+    if state == "roundComplete" then
+        drawRoundCompleteScreen()
+    end
 end
 
 function slotMachine.keypressed(key)
+    if state == "roundComplete" then
+        local n = tonumber(key)
+        if n and n >= 1 and n <= 3 and offerCards[n] then
+            -- Apply the chosen upgrade
+            table.insert(activeUpgrades, UPGRADES[offerCards[n]].id)
+            -- Start next round
+            round      = round + 1
+            local bonus = 0
+            for _, uid in ipairs(activeUpgrades) do
+                if uid == "extra_spin" then bonus = bonus + 2 end
+            end
+            spinsLeft  = SPINS_PER_ROUND + bonus
+            offerCards = {}
+            winResults = {}
+            totalWin   = 0
+            state      = "idle"
+        end
+        return
+    end
+
     if key == "space" then
-        if state == "idle" and coins >= SPIN_COST then
+        if state == "idle" and coins >= SPIN_COST and spinsLeft > 0 then
             startSpin()
             state     = "stopping"
             stopTimer = STOP_DELAY * 2
